@@ -7,7 +7,7 @@ A website for a mechanical engineering warehouse and manufacturer of industrial 
 
 - **Public Website (9+ Routes):**
   - **Home (`/`)**: Headline, `Browse Products` / `Request a Quote` / `Talk to an Engineer` CTAs, featured categories, featured products, verified ISO 9001:2015 / ISO 14001:2015 / ISO 45001:2018 / CE PED/2014/68/EU certifications, manufacturing overview, industries served, and technical resources.
-  - **Product Directory (`/products`, `/products/<category>`)**: Full-text SQLite FTS5 search, faceted filters (category, material, connection, pressure range with `bar`/`psi` toggle, size, application), sorting, pagination, side-by-side **Product Compare (`/compare`)**, and persistent `Add to Quote`.
+  - **Product Directory (`/products`, `/products/<category>`)**: Full-text SQLite FTS5 search locally (substring search on Vercel PostgreSQL), faceted filters (category, material, connection, pressure range with `bar`/`psi` toggle, size, application), sorting, pagination, side-by-side **Product Compare (`/compare`)**, and persistent `Add to Quote`.
   - **Interactive 3D Product Viewer (`/products/<category>/<slug>`)**: Self-contained WebGL2 `.glb` viewer supporting desktop/touch rotate & zoom, keyboard orbit/zoom, Reset View, Wireframe, Auto-rotate, Fullscreen, loading progress, non-engineering-drawing disclaimer, and automatic fallback to the Photo Gallery if unavailable or on error.
   - **WhatsApp Quote Builder (`/quote` + Slide-Over Drawer)**: Persistent multi-SKU quote cart, 4-step review flow, `https://wa.me/919930898964?text=...` generator with URL-length budget management, explicit *"Press Send in WhatsApp"* & manual-attachment notices, Copy Message button, and a **Web Enquiry Fallback Form** supporting up to 3 file attachments.
   - **Industries (`/industries`, `/industries/<slug>`)**, **About & Manufacturing (`/about`)**, **Resources & FAQs (`/resources`)** (including AGA Engineering's downloadable 25-page PDF catalog), **Distributors (`/distributors`)**, **Contact (`/contact`)**, and **Privacy/Terms**.
@@ -32,6 +32,19 @@ Prerequisites: **Python 3.11+** (verified on Python 3.13; no external pip depend
 ```powershell
 & "C:\Program Files\Blender Foundation\Blender 5.3\5.3\python\bin\python.exe" -m unittest discover -s tests -v
 ```
+
+## Deploying to Vercel
+
+The project uses the Python WSGI entrypoint in `index.py`, PostgreSQL for persistent application data, and a private Vercel Blob store for uploads. Connect both resources to the Vercel project before its first request. The app creates its schema and initial catalog only when the connected database has no tables; it refuses to initialize an unrelated or partially populated schema.
+
+Set these project environment variables for Production in Vercel:
+
+- `APP_ENV=production`
+- `AUTH_SECRET` and `IP_HASH_SALT`: independent random values, each at least 32 characters.
+- `SEED_ADMIN_PASSWORD`: a unique password of at least 12 characters for the initial Super Admin account. Remove it after the first successful initialization.
+- `PUBLIC_SITE_URL=https://agaengineering.vercel.app` (or the final custom domain).
+
+Vercel supplies `POSTGRES_URL` and `BLOB_STORE_ID` when the connected resources are configured. Never commit database credentials or application secrets.
 
 ## Regenerating 3D Assets (Optional)
 

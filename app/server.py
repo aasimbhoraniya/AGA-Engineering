@@ -30,6 +30,7 @@ from .auth import (
 from .config import settings
 from .db import (
     db_session,
+    DatabaseIntegrityError,
     get_site_settings,
     init_db,
     log_audit,
@@ -50,11 +51,11 @@ from .security import (
     hash_ip,
     is_valid_email,
     rate_limiter,
-    safe_storage_name,
     sanitize_csv_cell,
     security_headers,
     slugify,
 )
+from .storage import read_private_upload, read_public_upload, save_private_upload, save_public_upload
 from .views_admin import (
     render_admin_audit,
     render_admin_categories,
@@ -239,6 +240,60 @@ class AGAHandler(BaseHTTPRequestHandler):
             cache = "public, max-age=3600" if ext in {".css", ".js", ".png", ".jpg", ".glb", ".pdf"} else "no-cache"
         self._send_bytes(200, data, mime, {"Cache-Control": cache})
 
+    def _serve_uploaded_asset(self, conn: Any, path: str) -> None:
+        pathname = unquote(path[len("/uploads/"):])
+        if not re.fullmatch(r"public/[A-Za-z0-9_-]+\.[A-Za-z0-9]+", pathname):
+            self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
+            return
+        url = f"/uploads/{pathname}"
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM product_images i
+            JOIN products p ON p.id = i.product_id
+            JOIN categories c ON c.id = p.category_id
+            WHERE i.url = ? AND p.status = 'PUBLISHED' AND c.status = 'PUBLISHED'
+            UNION ALL
+            SELECT 1
+            FROM product_models m
+            JOIN products p ON p.id = m.product_id
+            JOIN categories c ON c.id = p.category_id
+            WHERE m.glb_url = ? AND p.status = 'PUBLISHED' AND c.status = 'PUBLISHED'
+            UNION ALL
+            SELECT 1 FROM resources WHERE file_url = ? AND status = 'PUBLISHED'
+            LIMIT 1
+            """,
+            (url, url, url),
+        ).fetchone()
+        if not row and not self._get_session(conn):
+            self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
+            return
+        if not row:
+            row = conn.execute(
+                """
+                SELECT 1 FROM product_images WHERE url = ?
+                UNION ALL SELECT 1 FROM product_models WHERE glb_url = ?
+                UNION ALL SELECT 1 FROM resources WHERE file_url = ?
+                LIMIT 1
+                """,
+                (url, url, url),
+            ).fetchone()
+            if not row:
+                self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8")
+                return
+
+        data = read_public_upload(pathname)
+        if data is None:
+            self._send_bytes(404, b"File Missing", "text/plain; charset=utf-8")
+            return
+        ext = Path(pathname).suffix.lower()
+        mime = {
+            ".glb": "model/gltf-binary",
+            ".pdf": "application/pdf",
+        }.get(ext) or mimetypes.guess_type(pathname)[0] or "application/octet-stream"
+        cache = "public, max-age=3600" if settings.is_production else "no-cache"
+        self._send_bytes(200, data, mime, {"Cache-Control": cache})
+
     def do_HEAD(self) -> None:
         self.do_GET()
 
@@ -252,6 +307,10 @@ class AGAHandler(BaseHTTPRequestHandler):
             return
 
         with db_session() as conn:
+            if path.startswith("/uploads/"):
+                self._serve_uploaded_asset(conn, path)
+                return
+
             # Utility & SEO routes
             if path == "/api/health":
                 conn.execute("SELECT 1").fetchone()
@@ -368,15 +427,18 @@ class AGAHandler(BaseHTTPRequestHandler):
                     if not att:
                         self._send_bytes(404, b"Not Found", "text/plain")
                         return
-                    fpath = (settings.PRIVATE_UPLOAD_DIR / att["storage_key"]).resolve()
-                    if not str(fpath).startswith(str(settings.PRIVATE_UPLOAD_DIR)) or not fpath.is_file():
+                    data = read_private_upload(att["storage_key"])
+                    if data is None:
                         self._send_bytes(404, b"File Missing", "text/plain")
                         return
                     self._send_bytes(
                         200,
-                        fpath.read_bytes(),
+                        data,
                         att["mime_type"],
-                        {"Content-Disposition": f'attachment; filename="{clean_text(att["original_name"], 80)}"'},
+                        {
+                            "Content-Disposition": f'attachment; filename="{clean_text(att["original_name"], 80)}"',
+                            "Cache-Control": "private, no-store",
+                        },
                     )
                     return
                 if path == "/admin/resources":
@@ -637,7 +699,7 @@ class AGAHandler(BaseHTTPRequestHandler):
                         )
                         log_audit(conn, user["id"], user["email"], "CREATE", "User", uid, f"Created {email} ({new_role})")
                         self._redirect("/admin/users?ok=Staff+user+created")
-                    except sqlite3.IntegrityError:
+                    except DatabaseIntegrityError:
                         self._redirect("/admin/users?err=Email+already+exists")
                     return
 
@@ -712,8 +774,7 @@ class AGAHandler(BaseHTTPRequestHandler):
             if not mime:
                 self._redirect(f"{redirect_to}?err=File+signature+check+failed+for+" + fname.replace(" ", "+"))
                 return
-            skey = safe_storage_name(ext)
-            (settings.PRIVATE_UPLOAD_DIR / skey).write_bytes(fobj["data"])
+            skey = save_private_upload(fname, fobj["data"], mime)
             uploaded_atts.append({"key": skey, "orig": fname, "mime": mime, "size": len(fobj["data"])})
 
         now = now_ts()
@@ -798,7 +859,14 @@ class AGAHandler(BaseHTTPRequestHandler):
             if old and old["slug"] != slug:
                 cat_row = conn.execute("SELECT slug FROM categories WHERE id=?", (category_id,)).fetchone()
                 conn.execute(
-                    "INSERT OR REPLACE INTO slug_redirects(old_slug, new_slug, category_slug, created_at) VALUES (?, ?, ?, ?)",
+                    """
+                    INSERT INTO slug_redirects(old_slug, new_slug, category_slug, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(old_slug) DO UPDATE SET
+                        new_slug=excluded.new_slug,
+                        category_slug=excluded.category_slug,
+                        created_at=excluded.created_at
+                    """,
                     (old["slug"], slug, cat_row["slug"] if cat_row else old["cslug"], now),
                 )
             conn.execute(
@@ -870,13 +938,12 @@ class AGAHandler(BaseHTTPRequestHandler):
         if ext not in ALLOWED_IMAGE_TYPES or len(up["data"]) > settings.MAX_IMAGE_BYTES or not detect_magic_mime(up["data"], ext):
             self._redirect(f"/admin/products/{pid}?err=Invalid+image+file+(JPG/PNG/WebP,+max+10+MB)")
             return
-        fname = safe_storage_name(ext)
-        (settings.PUBLIC_UPLOAD_DIR / fname).write_bytes(up["data"])
+        image_url = save_public_upload(up["filename"], up["data"], detect_magic_mime(up["data"], ext) or "application/octet-stream")
         conn.execute(
             "INSERT INTO product_images(id, product_id, url, alt_text, sort_order) VALUES (?, ?, ?, ?, 0)",
-            (new_id(), pid, f"/static/uploads/{fname}", alt),
+            (new_id(), pid, image_url, alt),
         )
-        log_audit(conn, user["id"], user["email"], "UPLOAD_IMAGE", "Product", pid, fname)
+        log_audit(conn, user["id"], user["email"], "UPLOAD_IMAGE", "Product", pid, Path(image_url).name)
         self._redirect(f"/admin/products/{pid}?ok=Image+uploaded")
 
     def _handle_upload_product_model(self, conn: sqlite3.Connection, user: Dict[str, Any], pid: str, fields: Dict[str, List[str]], files: Dict[str, List[Dict[str, Any]]]) -> None:
@@ -888,8 +955,7 @@ class AGAHandler(BaseHTTPRequestHandler):
         if ext not in ALLOWED_MODEL_TYPES or len(up["data"]) > settings.MAX_GLB_BYTES or not detect_magic_mime(up["data"], ext):
             self._redirect(f"/admin/products/{pid}?err=Invalid+glTF+2.0+.glb+file+(max+10+MB)")
             return
-        fname = safe_storage_name(".glb")
-        (settings.PUBLIC_UPLOAD_DIR / fname).write_bytes(up["data"])
+        model_url = save_public_upload(up["filename"], up["data"], "model/gltf-binary")
         verified = 1 if _first(fields, "verified") == "1" else 0
         vnote = clean_text(_first(fields, "verified_note"), 200)
         conn.execute(
@@ -898,9 +964,9 @@ class AGAHandler(BaseHTTPRequestHandler):
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(product_id) DO UPDATE SET glb_url=excluded.glb_url, size_bytes=excluded.size_bytes, verified=excluded.verified, verified_note=excluded.verified_note
             """,
-            (new_id(), pid, f"/static/uploads/{fname}", len(up["data"]), verified, vnote),
+            (new_id(), pid, model_url, len(up["data"]), verified, vnote),
         )
-        log_audit(conn, user["id"], user["email"], "UPLOAD_GLB", "Product", pid, fname)
+        log_audit(conn, user["id"], user["email"], "UPLOAD_GLB", "Product", pid, Path(model_url).name)
         self._redirect(f"/admin/products/{pid}?ok=3D+model+uploaded")
 
     def _handle_save_resource(self, conn: sqlite3.Connection, user: Dict[str, Any], fields: Dict[str, List[str]], files: Dict[str, List[Dict[str, Any]]]) -> None:
@@ -920,9 +986,7 @@ class AGAHandler(BaseHTTPRequestHandler):
             if ext not in ALLOWED_DOC_TYPES or len(up["data"]) > settings.MAX_DOC_BYTES or not detect_magic_mime(up["data"], ext):
                 self._redirect("/admin/resources?err=Only+valid+PDF+files+up+to+25+MB+are+allowed")
                 return
-            fname = safe_storage_name(".pdf")
-            (settings.PUBLIC_UPLOAD_DIR / fname).write_bytes(up["data"])
-            file_url = f"/static/uploads/{fname}"
+            file_url = save_public_upload(up["filename"], up["data"], "application/pdf")
             mime = "application/pdf"
             sbytes = len(up["data"])
 

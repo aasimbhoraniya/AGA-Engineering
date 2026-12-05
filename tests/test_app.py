@@ -1,6 +1,7 @@
 """Comprehensive unit & HTTP integration tests for AGA Engineering Web Platform."""
 
 import http.cookiejar
+import io
 import json
 import os
 import sys
@@ -26,10 +27,11 @@ os.environ["SEED_ADMIN_PASSWORD"] = "test-only-" + os.urandom(16).hex()
 
 from app.auth import has_capability, hash_password, verify_password  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.db import db_session, init_db, query_products  # noqa: E402
+from app.db import _postgres_placeholders, db_session, init_db, query_products  # noqa: E402
 from app.security import detect_magic_mime, sanitize_csv_cell  # noqa: E402
 from app.seed import seed_database  # noqa: E402
 from app.server import AGAHandler  # noqa: E402
+from app.wsgi import application  # noqa: E402
 from app.whatsapp import build_whatsapp_url, normalize_whatsapp_number  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 
@@ -40,6 +42,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class TestCoreLogic(unittest.TestCase):
+    def test_postgres_placeholder_translation_preserves_quoted_question_marks(self):
+        sql = "SELECT ?, '?' AS literal, \"?\" AS identifier, ?"
+        self.assertEqual(
+            _postgres_placeholders(sql),
+            "SELECT %s, '?' AS literal, \"?\" AS identifier, %s",
+        )
+
     def test_whatsapp_normalization_and_budget(self):
         self.assertEqual(normalize_whatsapp_number("+91-99308 98964"), "919930898964")
         self.assertIsNone(normalize_whatsapp_number("123"))
@@ -175,6 +184,23 @@ class TestHTTPIntegration(unittest.TestCase):
         with opener.open(self.base + "/api/admin/enquiries/export") as resp:
             csv_txt = resp.read().decode("utf-8")
             self.assertIn("'=EVIL_CO", csv_txt)
+
+
+class TestWSGIIntegration(unittest.TestCase):
+    def test_health_route_through_wsgi_adapter(self):
+        captured = {}
+        environ = {
+            "REQUEST_METHOD": "GET",
+            "PATH_INFO": "/api/health",
+            "QUERY_STRING": "",
+            "CONTENT_LENGTH": "0",
+            "REMOTE_ADDR": "127.0.0.1",
+            "wsgi.input": io.BytesIO(b""),
+        }
+
+        body = b"".join(application(environ, lambda status, headers: captured.update(status=status, headers=headers)))
+        self.assertEqual(captured["status"], "200 OK")
+        self.assertEqual(json.loads(body), {"status": "ok", "env": settings.APP_ENV})
 
 
 if __name__ == "__main__":

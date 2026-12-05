@@ -1,4 +1,4 @@
-"""SQLite database initialization, schema, FTS5 search, and domain query helpers."""
+"""Database initialization, schema, search, and domain query helpers."""
 
 import json
 import sqlite3
@@ -10,7 +10,68 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from .config import settings
 
 
-def get_connection() -> sqlite3.Connection:
+if settings.DATABASE_URL:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    DatabaseIntegrityError = psycopg.IntegrityError
+else:
+    DatabaseIntegrityError = sqlite3.IntegrityError
+
+
+def _postgres_placeholders(sql: str) -> str:
+    out: List[str] = []
+    quote: Optional[str] = None
+    i = 0
+    while i < len(sql):
+        char = sql[i]
+        if quote:
+            out.append(char)
+            if char == quote:
+                if i + 1 < len(sql) and sql[i + 1] == quote:
+                    out.append(sql[i + 1])
+                    i += 1
+                else:
+                    quote = None
+        elif char in {"'", '"'}:
+            quote = char
+            out.append(char)
+        elif char == "?":
+            out.append("%s")
+        else:
+            out.append(char)
+        i += 1
+    return "".join(out)
+
+
+class PostgresConnection:
+    def __init__(self, connection: Any):
+        self._connection = connection
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        translated = _postgres_placeholders(sql)
+        return self._connection.execute(translated, params)
+
+    def executescript(self, sql: str) -> None:
+        for statement in sql.split(";"):
+            if statement.strip():
+                self.execute(statement)
+
+    def commit(self) -> None:
+        self._connection.commit()
+
+    def rollback(self) -> None:
+        self._connection.rollback()
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+def get_connection() -> Any:
+    if settings.DATABASE_URL:
+        connection = psycopg.connect(settings.DATABASE_URL, row_factory=dict_row, connect_timeout=10)
+        return PostgresConnection(connection)
+
     conn = sqlite3.connect(str(settings.DATABASE_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -20,7 +81,7 @@ def get_connection() -> sqlite3.Connection:
 
 
 @contextmanager
-def db_session() -> Iterator[sqlite3.Connection]:
+def db_session() -> Iterator[Any]:
     conn = get_connection()
     try:
         yield conn
@@ -38,8 +99,7 @@ def new_id() -> str:
 
 def init_db() -> None:
     with db_session() as conn:
-        conn.executescript(
-            """
+        schema = """
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
                 email TEXT UNIQUE NOT NULL,
@@ -259,7 +319,13 @@ def init_db() -> None:
                 summary TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
-
+        """
+        if settings.DATABASE_URL:
+            conn.executescript(schema)
+        else:
+            conn.executescript(
+                schema
+                + """
             CREATE VIRTUAL TABLE IF NOT EXISTS products_fts USING fts5(
                 product_id UNINDEXED,
                 name,
@@ -271,11 +337,13 @@ def init_db() -> None:
                 applications,
                 specs_text
             );
-            """
-        )
+                """
+            )
 
 
-def rebuild_product_fts(conn: sqlite3.Connection, product_id: Optional[str] = None) -> None:
+def rebuild_product_fts(conn: Any, product_id: Optional[str] = None) -> None:
+    if settings.DATABASE_URL:
+        return
     if product_id:
         conn.execute("DELETE FROM products_fts WHERE product_id = ?", (product_id,))
         rows = conn.execute(
@@ -322,7 +390,7 @@ def rebuild_product_fts(conn: sqlite3.Connection, product_id: Optional[str] = No
         )
 
 
-def get_site_settings(conn: sqlite3.Connection) -> Dict[str, Any]:
+def get_site_settings(conn: Any) -> Dict[str, Any]:
     rows = conn.execute("SELECT key, value_json FROM site_settings").fetchall()
     out: Dict[str, Any] = {}
     for row in rows:
@@ -333,7 +401,7 @@ def get_site_settings(conn: sqlite3.Connection) -> Dict[str, Any]:
     return out
 
 
-def set_site_setting(conn: sqlite3.Connection, key: str, value: Any, actor: str) -> None:
+def set_site_setting(conn: Any, key: str, value: Any, actor: str) -> None:
     now = int(time.time())
     conn.execute(
         """
@@ -349,7 +417,7 @@ def set_site_setting(conn: sqlite3.Connection, key: str, value: Any, actor: str)
 
 
 def log_audit(
-    conn: sqlite3.Connection,
+    conn: Any,
     actor_id: Optional[str],
     actor_email: str,
     action: str,
@@ -367,7 +435,7 @@ def log_audit(
 
 
 def query_products(
-    conn: sqlite3.Connection,
+    conn: Any,
     q: str = "",
     category_slug: str = "",
     materials: Optional[List[str]] = None,
@@ -411,14 +479,15 @@ def query_products(
     if q_clean:
         tokens = [t.replace('"', "") for t in q_clean.split() if t.strip()]
         fts_query = " AND ".join(f'"{t}"*' for t in tokens)
-        try:
-            fts_rows = conn.execute(
-                "SELECT product_id FROM products_fts WHERE products_fts MATCH ? ORDER BY rank",
-                (fts_query,),
-            ).fetchall()
-            fts_ids = [r["product_id"] for r in fts_rows]
-        except sqlite3.Error:
-            fts_ids = []
+        if not settings.DATABASE_URL:
+            try:
+                fts_rows = conn.execute(
+                    "SELECT product_id FROM products_fts WHERE products_fts MATCH ? ORDER BY rank",
+                    (fts_query,),
+                ).fetchall()
+                fts_ids = [r["product_id"] for r in fts_rows]
+            except sqlite3.Error:
+                fts_ids = []
 
         like_pat = f"%{q_clean.lower()}%"
         like_rows = conn.execute(

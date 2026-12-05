@@ -22,7 +22,8 @@ def _load_env_file(path: Path) -> None:
 _load_env_file(BASE_DIR / ".env.local")
 _load_env_file(BASE_DIR / ".env")
 
-APP_ENV = os.getenv("APP_ENV", "development")
+IS_VERCEL = os.getenv("VERCEL", "").lower() in {"1", "true"}
+APP_ENV = os.getenv("APP_ENV", "production" if IS_VERCEL else "development")
 
 
 def _secret_from_env(name: str) -> str:
@@ -36,10 +37,13 @@ def _secret_from_env(name: str) -> str:
 
 class Settings:
     APP_ENV: str = APP_ENV
+    IS_VERCEL: bool = IS_VERCEL
     APP_HOST: str = os.getenv("APP_HOST", "127.0.0.1")
     APP_PORT: int = int(os.getenv("APP_PORT", "8000"))
     PUBLIC_SITE_URL: str = os.getenv("PUBLIC_SITE_URL", "http://127.0.0.1:8000").rstrip("/")
 
+    DATABASE_URL: str = os.getenv("POSTGRES_URL") or os.getenv("DATABASE_URL", "")
+    BLOB_STORE_ID: str = os.getenv("BLOB_STORE_ID", "")
     DATABASE_PATH: Path = (BASE_DIR / os.getenv("DATABASE_PATH", "./data/aga_engineering.db")).resolve()
     STATIC_DIR: Path = (BASE_DIR / "static").resolve()
     PRIVATE_UPLOAD_DIR: Path = (BASE_DIR / os.getenv("PRIVATE_UPLOAD_DIR", "./storage/private")).resolve()
@@ -70,6 +74,11 @@ if settings.is_production and (
     len(settings.AUTH_SECRET) < 32 or len(settings.IP_HASH_SALT) < 32
 ):
     raise RuntimeError("Production requires AUTH_SECRET and IP_HASH_SALT of at least 32 characters.")
-settings.DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-settings.PRIVATE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-settings.PUBLIC_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+if settings.IS_VERCEL and not settings.DATABASE_URL:
+    raise RuntimeError("Connect a PostgreSQL database to Vercel and provide POSTGRES_URL or DATABASE_URL.")
+if settings.IS_VERCEL and not settings.BLOB_STORE_ID:
+    raise RuntimeError("Connect a Vercel Blob store to this project.")
+if not settings.IS_VERCEL:
+    settings.DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    settings.PRIVATE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    settings.PUBLIC_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

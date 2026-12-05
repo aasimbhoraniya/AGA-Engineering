@@ -1334,6 +1334,6 @@ def seed_database(force: bool = False) -> None:
             )
             if rtype == "CATALOGUE":
                 for pid in product_ids_by_slug.values():
-                    conn.execute("INSERT OR IGNORE INTO product_resources(product_id, resource_id) VALUES (?, ?)", (pid, rid))
+                    conn.execute("INSERT INTO product_resources(product_id, resource_id) VALUES (?, ?) ON CONFLICT DO NOTHING", (pid, rid))
 
         rebuild_product_fts(conn)
