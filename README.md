@@ -1,6 +1,7 @@
 # AGA Engineering — Industrial Web Platform & WhatsApp Quote Portal
 
 A full-stack industrial engineering catalog, interactive 3D product viewer, WhatsApp quote builder, and role-based staff admin portal built for **AGA Engineering** (`www.agaengg.com`).
+A website for a mechanical engineering warehouse and manufacturer of industrial products.
 
 ## Features Implemented
 
